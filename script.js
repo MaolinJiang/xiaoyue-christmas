@@ -371,12 +371,17 @@
   }
 
   /* ---------- 4. 背景音乐：Christmas — Ikson ---------- */
+  const BGM_FALLBACK_URL =
+    'https://iksonmusic.s3.eu-central-1.amazonaws.com/public/tracks/000/000/039/ff3888e73f464058bc467720926840503fa65a47.mp3';
+
   const audio = {
     el: null,
     playing: false,
     starting: false,
     token: 0,
     fadeRaf: 0,
+    usingFallback: false,
+    hintTimer: 0,
   };
 
   function updateMusicUI(playing) {
@@ -388,6 +393,21 @@
       'aria-label',
       playing ? '暂停背景音乐：Christmas - Ikson' : '播放背景音乐：Christmas - Ikson'
     );
+  }
+
+  function showMusicHint(message) {
+    let hint = $('#musicHint');
+    if (!hint) {
+      hint = doc.createElement('div');
+      hint.id = 'musicHint';
+      hint.className = 'music-hint';
+      hint.setAttribute('role', 'status');
+      doc.body.appendChild(hint);
+    }
+    hint.textContent = message;
+    hint.classList.add('is-visible');
+    window.clearTimeout(audio.hintTimer);
+    audio.hintTimer = window.setTimeout(() => hint.classList.remove('is-visible'), 3800);
   }
 
   function fadeVolume(target, duration, onDone) {
@@ -417,30 +437,116 @@
     audio.fadeRaf = window.requestAnimationFrame(step);
   }
 
+  function isWeChat() {
+    return /MicroMessenger/i.test(navigator.userAgent || '');
+  }
+
+  // 微信内置浏览器（尤其 iOS）对 HTMLAudioElement 有限制，借 WeixinJSBridge 触发更稳
+  function playWithBridge(el) {
+    return new Promise((resolve, reject) => {
+      let done = false;
+
+      const finish = (fn, value) => {
+        if (done) return;
+        done = true;
+        fn(value);
+      };
+
+      const attempt = () => {
+        let promise;
+        try {
+          promise = el.play();
+        } catch (error) {
+          finish(reject, error);
+          return;
+        }
+        if (promise && typeof promise.then === 'function') {
+          promise.then(
+            (value) => finish(resolve, value),
+            (error) => finish(reject, error)
+          );
+        } else {
+          finish(resolve, undefined);
+        }
+      };
+
+      if (!isWeChat()) {
+        attempt();
+        return;
+      }
+
+      const invokeBridge = () => {
+        if (window.WeixinJSBridge && typeof window.WeixinJSBridge.invoke === 'function') {
+          try {
+            window.WeixinJSBridge.invoke('getNetworkType', {}, attempt);
+            return true;
+          } catch (error) {
+            return false;
+          }
+        }
+        return false;
+      };
+
+      if (invokeBridge()) return;
+
+      const onReady = () => {
+        if (done) return;
+        if (!invokeBridge()) attempt();
+      };
+      doc.addEventListener('WeixinJSBridgeReady', onReady, { once: true });
+      window.setTimeout(() => {
+        if (done) return;
+        doc.removeEventListener('WeixinJSBridgeReady', onReady);
+        if (!invokeBridge()) attempt();
+      }, 450);
+    });
+  }
+
   async function startBgm() {
     if (!audio.el || audio.playing || audio.starting) return;
     audio.starting = true;
     const token = ++audio.token;
+    const el = audio.el;
+    el.volume = 0;
 
-    try {
-      audio.el.volume = 0;
-      await audio.el.play();
-
+    const succeed = () => {
       if (token !== audio.token) {
-        audio.el.pause();
-        return;
+        el.pause();
+        return false;
       }
-
       audio.playing = true;
       audio.starting = false;
       updateMusicUI(true);
       fadeVolume(0.68, 1400);
+      return true;
+    };
+
+    try {
+      await playWithBridge(el);
+      succeed();
+      return;
     } catch (error) {
-      if (token === audio.token) {
-        audio.starting = false;
-        audio.playing = false;
-        updateMusicUI(false);
+      if (token !== audio.token) return;
+    }
+
+    // 站内音频加载失败时，回退到 Ikson 官方音频地址再试一次
+    if (!audio.usingFallback) {
+      audio.usingFallback = true;
+      try {
+        el.src = BGM_FALLBACK_URL;
+        el.load();
+        await playWithBridge(el);
+        if (succeed()) return;
+      } catch (error) {
+        if (token !== audio.token) return;
       }
+    }
+
+    if (token === audio.token) {
+      audio.starting = false;
+      audio.playing = false;
+      updateMusicUI(false);
+      showMusicHint('音乐没有播放出来，请检查手机网络后再点一次');
     }
   }
 
@@ -461,6 +567,7 @@
 
     audio.el = element;
     element.volume = 0.68;
+    element.setAttribute('playsinline', '');
     updateMusicUI(false);
 
     button.addEventListener('click', () => {
@@ -477,10 +584,13 @@
       updateMusicUI(false);
     });
 
+    // 开始播放时的加载错误由 startBgm 捕获并回退；这里只处理播放中途出错
     element.addEventListener('error', () => {
-      audio.starting = false;
+      if (!audio.playing) return;
       audio.playing = false;
+      audio.starting = false;
       updateMusicUI(false);
+      showMusicHint('音乐中断了，请检查网络后再点一次');
     });
   }
 
